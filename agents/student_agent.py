@@ -1,13 +1,22 @@
-"""Student agent: edit ONLY this file."""
+"""Student agent for Goblet Gobblers.
 
+Iteration 4: an evaluation function. Instead of choosing among the safe moves at random, the
+agent scores the board after each one and plays the best.
+
+The evaluation looks at every winning line that does not go through the blocked square. A line
+where only one player has pieces on top is worth more the more of it they hold. Lines where both
+players have pieces are worth nothing to either of them.
+"""
+from __future__ import annotations
 
 from agents.agent import Agent
+from constants import OBSTACLE, WIN_LENGTH
+from helpers import LINES, get_valid_moves, execute_move, check_winner, copy_state, top_view
 from store import register_agent
-from helpers import (Move, get_valid_moves, execute_move, check_winner,
-                     check_endgame, random_move, copy_state, top_view)
-from constants import *
-import numpy as np
-import time
+
+
+LINE_SCORE = (0, 1, 5, 25, 0)   # value of a line by how many of its cells one player holds
+
 
 def after(board, reserves, player, move):
     """Return (board, reserves) after `player` plays `move`. The originals are not changed."""
@@ -18,12 +27,28 @@ def after(board, reserves, player, move):
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Wins if it can, avoids moves that let the opponent win next turn, otherwise plays randomly."""
+    """Wins if it can, skips losing moves, and picks the safe move the evaluation likes best."""
 
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
-        self.rng = np.random.default_rng()
+
+    def evaluate(self, board, player):
+        """Score the board for `player`: positive is good for `player`, negative is bad."""
+        owners = top_view(board)[0].tolist()
+        opponent = 3 - player
+        score = 0
+        for line in LINES[WIN_LENGTH]:
+            cells = [owners[r][c] for r, c in line]
+            if OBSTACLE in cells:
+                continue                    # this line can never be completed
+            mine = cells.count(player)
+            theirs = cells.count(opponent)
+            if theirs == 0:
+                score += LINE_SCORE[mine]
+            if mine == 0:
+                score -= LINE_SCORE[theirs]
+        return score
 
     def opponent_can_win(self, board, reserves, opponent):
         """Return True if `opponent`, moving next, has a move that wins at once."""
@@ -34,20 +59,19 @@ class StudentAgent(Agent):
         return False
 
     def step(self, board, reserves, player, opponent):
-        """Return a winning move, else a random safe move, else any legal move."""
+        """Return a winning move, else the best-scoring safe move, else any legal move."""
         moves = get_valid_moves(board, reserves, player)
         if not moves:
             return None
-        safe = []
+        best_move, best_score = None, None
         for move in moves:
             b, r = after(board, reserves, player, move)
             winner = check_winner(b, player)
             if winner == player:
                 return move
-            if winner == opponent:
-                continue                    # lifting this piece uncovered the opponent's line
-            if not self.opponent_can_win(b, r, opponent):
-                safe.append(move)
-        pool = safe or moves                # every move loses: play any of them
-        return pool[int(self.rng.integers(len(pool)))]
-
+            if winner == opponent or self.opponent_can_win(b, r, opponent):
+                continue
+            score = self.evaluate(b, player)
+            if best_score is None or score > best_score:
+                best_move, best_score = move, score
+        return best_move if best_move is not None else moves[0]
