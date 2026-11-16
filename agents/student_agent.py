@@ -18,20 +18,36 @@ def after(board, reserves, player, move):
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Plays a winning move if there is one, otherwise a random legal move."""
+    """Wins if it can, avoids moves that let the opponent win next turn, otherwise plays randomly."""
 
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
         self.rng = np.random.default_rng()
 
+    def opponent_can_win(self, board, reserves, opponent):
+        """Return True if `opponent`, moving next, has a move that wins at once."""
+        for reply in get_valid_moves(board, reserves, opponent):
+            b, _ = after(board, reserves, opponent, reply)
+            if check_winner(b, opponent) == opponent:
+                return True
+        return False
+
     def step(self, board, reserves, player, opponent):
-        """Return a move that wins now, or a random legal move."""
+        """Return a winning move, else a random safe move, else any legal move."""
         moves = get_valid_moves(board, reserves, player)
         if not moves:
             return None
+        safe = []
         for move in moves:
-            b, _ = after(board, reserves, player, move)
-            if check_winner(b, player) == player:
+            b, r = after(board, reserves, player, move)
+            winner = check_winner(b, player)
+            if winner == player:
                 return move
-        return moves[int(self.rng.integers(len(moves)))]
+            if winner == opponent:
+                continue                    # lifting this piece uncovered the opponent's line
+            if not self.opponent_can_win(b, r, opponent):
+                safe.append(move)
+        pool = safe or moves                # every move loses: play any of them
+        return pool[int(self.rng.integers(len(pool)))]
+
