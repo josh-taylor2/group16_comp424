@@ -1,11 +1,7 @@
 """Student agent for Goblet Gobblers.
 
-Iteration 4: an evaluation function. Instead of choosing among the safe moves at random, the
-agent scores the board after each one and plays the best.
-
-The evaluation looks at every winning line that does not go through the blocked square. A line
-where only one player has pieces on top is worth more the more of it they hold. Lines where both
-players have pieces are worth nothing to either of them.
+Depth-2 negamax with alpha-beta pruning. Leaf positions are scored by
+counting open lines; wins are scored above any evaluation.
 """
 from __future__ import annotations
 
@@ -16,6 +12,9 @@ from store import register_agent
 
 
 LINE_SCORE = (0, 1, 5, 25, 0)   # value of a line by how many of its cells one player holds
+WIN_SCORE = 10_000              # bigger than any evaluation
+INFINITY = 10 * WIN_SCORE
+SEARCH_DEPTH = 2                # plies: our move, then the opponent's reply
 
 
 def after(board, reserves, player, move):
@@ -27,7 +26,7 @@ def after(board, reserves, player, move):
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Wins if it can, skips losing moves, and picks the safe move the evaluation likes best."""
+    """Two-ply alpha-beta search with a line-counting evaluation."""
 
     def __init__(self):
         super().__init__()
@@ -50,28 +49,42 @@ class StudentAgent(Agent):
                 score -= LINE_SCORE[theirs]
         return score
 
-    def opponent_can_win(self, board, reserves, opponent):
-        """Return True if `opponent`, moving next, has a move that wins at once."""
-        for reply in get_valid_moves(board, reserves, opponent):
-            b, _ = after(board, reserves, opponent, reply)
-            if check_winner(b, opponent) == opponent:
-                return True
-        return False
+    def score_move(self, board, reserves, player, move, depth, alpha, beta):
+        """Return the value for `player` of playing `move`, searching `depth` plies in total."""
+        b, r = after(board, reserves, player, move)
+        winner = check_winner(b, player)
+        if winner == player:
+            return WIN_SCORE
+        if winner:
+            return -WIN_SCORE               # the move uncovered the opponent's line
+        if depth <= 1:
+            return self.evaluate(b, player)
+        return -self.negamax(b, r, 3 - player, depth - 1, -beta, -alpha)
+
+    def negamax(self, board, reserves, player, depth, alpha, beta):
+        """Return the value of the position for `player`, who is about to move."""
+        moves = get_valid_moves(board, reserves, player)
+        if not moves:
+            return -WIN_SCORE               # no legal move loses (rule 30)
+        best = -INFINITY
+        for move in moves:
+            score = self.score_move(board, reserves, player, move, depth, alpha, beta)
+            if score > best:
+                best = score
+            if best > alpha:
+                alpha = best
+            if alpha >= beta:
+                break                       # the opponent will never allow this line of play
+        return best
 
     def step(self, board, reserves, player, opponent):
-        """Return a winning move, else the best-scoring safe move, else any legal move."""
+        """Return the move with the best two-ply search value."""
         moves = get_valid_moves(board, reserves, player)
         if not moves:
             return None
-        best_move, best_score = None, None
+        best_move, alpha = moves[0], -INFINITY
         for move in moves:
-            b, r = after(board, reserves, player, move)
-            winner = check_winner(b, player)
-            if winner == player:
-                return move
-            if winner == opponent or self.opponent_can_win(b, r, opponent):
-                continue
-            score = self.evaluate(b, player)
-            if best_score is None or score > best_score:
-                best_move, best_score = move, score
-        return best_move if best_move is not None else moves[0]
+            score = self.score_move(board, reserves, player, move, SEARCH_DEPTH, alpha, INFINITY)
+            if score > alpha:
+                best_move, alpha = move, score
+        return best_move
