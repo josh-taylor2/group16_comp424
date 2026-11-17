@@ -1,8 +1,10 @@
 """Student agent for Goblet Gobblers.
 
-Alpha-beta search with iterative deepening: searches depth 1, 2, 3, ...
-until the time budget runs out, then plays the best move from the last
-completed depth.
+move ordering. Alpha-beta prunes far more when good moves are searched first, so
+the agent now:
+  - searches the best move of the previous depth first at the root, and
+  - tries larger pieces before smaller ones everywhere else (a large can never be covered).
+Better pruning means the agent reaches deeper in the same time.
 """
 from __future__ import annotations
 
@@ -31,10 +33,16 @@ def after(board, reserves, player, move):
     execute_move(b, r, player, move)
     return b, r
 
+def ordered_moves(board, reserves, player):
+    """Return the legal moves of `player`, larger pieces first."""
+    moves = get_valid_moves(board, reserves, player)
+    moves.sort(key=lambda move: move.size, reverse=True)
+    return moves
+
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Alpha-beta search with iterative deepening and a line-counting evaluation."""
+    """Alpha-beta search with iterative deepening, move ordering and a line-counting evaluation."""
 
     def __init__(self):
         super().__init__()
@@ -74,7 +82,7 @@ class StudentAgent(Agent):
         """Return the value of the position for `player`, who is about to move."""
         if time.perf_counter() > self.deadline:
             raise TimeUp
-        moves = get_valid_moves(board, reserves, player)
+        moves = ordered_moves(board, reserves, player)
         if not moves:
             return -WIN_SCORE               # no legal move loses (rule 30)
         best = -INFINITY
@@ -100,7 +108,7 @@ class StudentAgent(Agent):
     def step(self, board, reserves, player, opponent):
         """Return the best move found by searching deeper and deeper until time runs out."""
         self.deadline = time.perf_counter() + TIME_BUDGET
-        moves = get_valid_moves(board, reserves, player)
+        moves = ordered_moves(board, reserves, player)
         if not moves:
             return None
         best_move = moves[0]
@@ -111,5 +119,8 @@ class StudentAgent(Agent):
                 break                       # keep the result of the last finished depth
             best_move = move
             if abs(score) >= WIN_SCORE:
-                break                       # forced win/loss found
+                break  # a forced win or loss was found; deeper won't change it
+            #search the best move so far first next time: it usually stays the best.
+            moves.remove(best_move)
+            moves.insert(0, best_move)
         return best_move
