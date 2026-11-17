@@ -1,12 +1,15 @@
 """Student agent for Goblet Gobblers.
 
-Depth-2 negamax with alpha-beta pruning. Leaf positions are scored by
-counting open lines; wins are scored above any evaluation.
+Alpha-beta search with iterative deepening: searches depth 1, 2, 3, ...
+until the time budget runs out, then plays the best move from the last
+completed depth.
 """
 from __future__ import annotations
 
+import time
+
 from agents.agent import Agent
-from constants import OBSTACLE, WIN_LENGTH
+from constants import OBSTACLE, STEP_TIME_LIMIT, WIN_LENGTH
 from helpers import LINES, get_valid_moves, execute_move, check_winner, copy_state, top_view
 from store import register_agent
 
@@ -14,7 +17,12 @@ from store import register_agent
 LINE_SCORE = (0, 1, 5, 25, 0)   # value of a line by how many of its cells one player holds
 WIN_SCORE = 10_000              # bigger than any evaluation
 INFINITY = 10 * WIN_SCORE
-SEARCH_DEPTH = 2                # plies: our move, then the opponent's reply
+TIME_BUDGET = 0.6 * STEP_TIME_LIMIT   # leave a safety margin under the 2 s limit
+MAX_DEPTH = 10
+
+
+class TimeUp(Exception):
+    """Raised inside the search when the time budget for this move is spent."""
 
 
 def after(board, reserves, player, move):
@@ -26,11 +34,12 @@ def after(board, reserves, player, move):
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Two-ply alpha-beta search with a line-counting evaluation."""
+    """Alpha-beta search with iterative deepening and a line-counting evaluation."""
 
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
+        self.deadline = 0.0
 
     def evaluate(self, board, player):
         """Score the board for `player`: positive is good for `player`, negative is bad."""
@@ -63,6 +72,8 @@ class StudentAgent(Agent):
 
     def negamax(self, board, reserves, player, depth, alpha, beta):
         """Return the value of the position for `player`, who is about to move."""
+        if time.perf_counter() > self.deadline:
+            raise TimeUp
         moves = get_valid_moves(board, reserves, player)
         if not moves:
             return -WIN_SCORE               # no legal move loses (rule 30)
@@ -77,14 +88,28 @@ class StudentAgent(Agent):
                 break                       # the opponent will never allow this line of play
         return best
 
+    def search_root(self, board, reserves, player, moves, depth):
+        """Search every root move to `depth` plies; return (best move, its score)."""
+        best_move, alpha = moves[0], -INFINITY
+        for move in moves:
+            score = self.score_move(board, reserves, player, move, depth, alpha, INFINITY)
+            if score > alpha:
+                best_move, alpha = move, score
+        return best_move, alpha
+
     def step(self, board, reserves, player, opponent):
-        """Return the move with the best two-ply search value."""
+        """Return the best move found by searching deeper and deeper until time runs out."""
+        self.deadline = time.perf_counter() + TIME_BUDGET
         moves = get_valid_moves(board, reserves, player)
         if not moves:
             return None
-        best_move, alpha = moves[0], -INFINITY
-        for move in moves:
-            score = self.score_move(board, reserves, player, move, SEARCH_DEPTH, alpha, INFINITY)
-            if score > alpha:
-                best_move, alpha = move, score
+        best_move = moves[0]
+        for depth in range(1, MAX_DEPTH + 1):
+            try:
+                move, score = self.search_root(board, reserves, player, moves, depth)
+            except TimeUp:
+                break                       # keep the result of the last finished depth
+            best_move = move
+            if abs(score) >= WIN_SCORE:
+                break                       # forced win/loss found
         return best_move
