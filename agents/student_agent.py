@@ -1,22 +1,30 @@
-"""Student agent for Goblet Gobblers.
+"""Student agent for Goblet Gobblers: alpha-beta search with iterative deepening.
 
-move ordering. Alpha-beta prunes far more when good moves are searched first, so
-the agent now:
-  - searches the best move of the previous depth first at the root, and
-  - tries larger pieces before smaller ones everywhere else (a large can never be covered).
-Better pruning means the agent reaches deeper in the same time.
+How our agent picks a move:
+  1. Search depth 1, 2, 3, ... with negamax and alpha-beta pruning, until about 60% of the
+     2-second limit is used, and play the best move from the deepest search that finished.
+  2. Search moves in a sensible order: the previous depth's best move first at the root, then
+     larger pieces before smaller ones, so alpha-beta prunes more.
+  3. Score wins by how soon they happen, so the agent wins as fast as it can and, when it is
+     losing, holds out as long as it can.
+  4. Score other positions by counting open lines: a line through the blocked square is
+     ignored, and a line only one player is on is worth more the more of it they hold. A small
+     bonus goes to large pieces on top, because nothing can cover them.
+
+faster wins, the large-piece bonus, and final cleanup.
 """
 from __future__ import annotations
 
 import time
 
 from agents.agent import Agent
-from constants import OBSTACLE, STEP_TIME_LIMIT, WIN_LENGTH
+from constants import LARGE, OBSTACLE, STEP_TIME_LIMIT, WIN_LENGTH
 from helpers import LINES, get_valid_moves, execute_move, check_winner, copy_state, top_view
 from store import register_agent
 
 
 LINE_SCORE = (0, 1, 5, 25, 0)   # value of a line by how many of its cells one player holds
+LARGE_BONUS = 2                 # per large piece on top: it can never be covered
 WIN_SCORE = 10_000              # bigger than any evaluation
 INFINITY = 10 * WIN_SCORE
 TIME_BUDGET = 0.6 * STEP_TIME_LIMIT   # leave a safety margin under the 2 s limit
@@ -51,9 +59,12 @@ class StudentAgent(Agent):
 
     def evaluate(self, board, player):
         """Score the board for `player`: positive is good for `player`, negative is bad."""
-        owners = top_view(board)[0].tolist()
+        owners, sizes = top_view(board)
         opponent = 3 - player
-        score = 0
+        large_on_top = sizes == LARGE
+        score = LARGE_BONUS * (int((large_on_top & (owners == player)).sum())
+                               - int((large_on_top & (owners == opponent)).sum()))
+        owners = owners.tolist()
         for line in LINES[WIN_LENGTH]:
             cells = [owners[r][c] for r, c in line]
             if OBSTACLE in cells:
@@ -67,24 +78,31 @@ class StudentAgent(Agent):
         return score
 
     def score_move(self, board, reserves, player, move, depth, alpha, beta):
-        """Return the value for `player` of playing `move`, searching `depth` plies in total."""
+        """Return the value for `player` of playing `move`, searching `depth` plies in total.
+
+        A win found with more depth left is a sooner win, so it scores higher (WIN_SCORE + depth).
+        """
         b, r = after(board, reserves, player, move)
         winner = check_winner(b, player)
         if winner == player:
-            return WIN_SCORE
+            return WIN_SCORE + depth
         if winner:
-            return -WIN_SCORE               # the move uncovered the opponent's line
+            return -WIN_SCORE - depth       # the move uncovered the opponent's line
         if depth <= 1:
             return self.evaluate(b, player)
         return -self.negamax(b, r, 3 - player, depth - 1, -beta, -alpha)
 
     def negamax(self, board, reserves, player, depth, alpha, beta):
-        """Return the value of the position for `player`, who is about to move."""
+        """Return the value of the position for `player`, who is about to move.
+
+        Negamax: a child's value is negated, because what is good for one player is bad for the
+        other. Raises TimeUp when the time budget is spent.
+        """
         if time.perf_counter() > self.deadline:
             raise TimeUp
         moves = ordered_moves(board, reserves, player)
         if not moves:
-            return -WIN_SCORE               # no legal move loses (rule 30)
+            return -WIN_SCORE - depth       # no legal move loses (rule 30)
         best = -INFINITY
         for move in moves:
             score = self.score_move(board, reserves, player, move, depth, alpha, beta)
