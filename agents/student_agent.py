@@ -10,11 +10,14 @@ from helpers import LINES
 
 LINE_SCORE = (0, 1, 5, 25, 0)
 LARGE_BONUS = 2
-WIN_SCORE = 10_000
-INFINITY = 10 * WIN_SCORE
+WIN_SCORE = 100_000
+WIN_BOUND = WIN_SCORE - 1000
 TIME_BUDGET = 0.6 * STEP_TIME_LIMIT
 MAX_DEPTH = 10
+TABLE_LIMIT = 400_000
+EXACT, LOWER_BOUND, UPPER_BOUND = 0, 1, 2
 ALL_CELLS = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
+NO_MOVE = -1                    # the packed move 0 is a real move
 
 
 def build_cells_of():
@@ -52,6 +55,8 @@ class StudentAgent(Agent):
         self.obstacle = -2
         self.live_lines = ()
         self.lines_through = ()
+        self.table = {}
+        self.calls = 0
         self.deadline = 0.0
 
     def set_up_lines(self, obstacle):
@@ -179,38 +184,99 @@ class StudentAgent(Agent):
         return score + LARGE_BONUS * (self.pieces[player][LARGE].bit_count()
                                       - self.pieces[3 - player][LARGE].bit_count())
 
-    def value_after(self, player, move, depth, alpha, beta):
+    def position_key(self, player):
+        first = self.pieces[1]
+        second = self.pieces[2]
+        key = first[SMALL]
+        for mask in (first[MEDIUM], first[LARGE], second[SMALL], second[MEDIUM], second[LARGE]):
+            key = (key << 16) | mask
+        return (key << 1) | (player - 1)
+
+    def ordered_moves(self, player, first_move):
+        moves = self.moves_for(player)
+        if first_move != NO_MOVE and first_move in moves:
+            moves.remove(first_move)
+            moves.insert(0, first_move)
+        return moves
+
+    def value_after(self, player, move, depth, alpha, beta, ply):
         winner = self.winner_after(player, move)
         if winner:
-            return WIN_SCORE + depth if winner == player else -WIN_SCORE - depth
+            return WIN_SCORE - ply if winner == player else -WIN_SCORE + ply
+        if ply + 1 >= MAX_PLIES:
+            return 0                        # nobody won inside the ply cap, so the game is a draw
         if depth <= 1:
             return self.evaluate(player)
-        return -self.search(3 - player, depth - 1, -beta, -alpha)
+        return -self.search(3 - player, depth - 1, -beta, -alpha, ply + 1)
 
-    def search(self, player, depth, alpha, beta):
+    def search(self, player, depth, alpha, beta, ply):
         if time.perf_counter() > self.deadline:
             raise TimeUp
-        moves = self.moves_for(player)
+
+        window_floor = alpha
+        key = self.position_key(player)
+        best_move = NO_MOVE
+        entry = self.table.get(key)
+        if entry is not None:
+            stored_depth, stored_score, stored_flag, best_move = entry
+            stored_score = self.from_table(stored_score, ply)
+            if stored_depth >= depth and (stored_flag == EXACT
+                                          or (stored_flag == LOWER_BOUND and stored_score >= beta)
+                                          or (stored_flag == UPPER_BOUND and stored_score <= alpha)):
+                return stored_score
+
+        moves = self.ordered_moves(player, best_move)
         if not moves:
-            return -WIN_SCORE - depth       # no legal move loses (rule 30)
-        best = -INFINITY
+            return -WIN_SCORE + ply         # no legal move loses (rule 30)
+        best = -WIN_SCORE - 1
         for move in moves:
             self.play(player, move)
-            score = self.value_after(player, move, depth, alpha, beta)
+            score = self.value_after(player, move, depth, alpha, beta, ply)
             self.take_back(player, move)
             if score > best:
                 best = score
-            if best > alpha:
-                alpha = best
-            if alpha >= beta:
-                break
+                best_move = move
+                if best > alpha:
+                    alpha = best
+                    if alpha >= beta:
+                        break
+        self.store(key, depth, self.to_table(best, ply), self.to_table(window_floor, ply),
+                   self.to_table(beta, ply), best_move)
         return best
 
-    def search_root(self, player, moves, depth):
-        best_move, alpha = moves[0], -INFINITY
+    @staticmethod
+    def to_table(score, ply):
+        """Turn a win score found at `ply` into 'win in so many plies from here'."""
+        if score > WIN_BOUND:
+            return score + ply
+        if score < -WIN_BOUND:
+            return score - ply
+        return score
+
+    @staticmethod
+    def from_table(score, ply):
+        if score > WIN_BOUND:
+            return score - ply
+        if score < -WIN_BOUND:
+            return score + ply
+        return score
+
+    def store(self, key, depth, score, alpha, beta, move):
+        if len(self.table) >= TABLE_LIMIT:
+            self.table.clear()
+        if score <= alpha:
+            flag = UPPER_BOUND
+        elif score >= beta:
+            flag = LOWER_BOUND
+        else:
+            flag = EXACT
+        self.table[key] = (depth, score, flag, move)
+
+    def search_root(self, player, moves, depth, ply):
+        best_move, alpha = moves[0], -WIN_SCORE - 1
         for move in moves:
             self.play(player, move)
-            score = self.value_after(player, move, depth, alpha, INFINITY)
+            score = self.value_after(player, move, depth, alpha, WIN_SCORE + 1, ply)
             self.take_back(player, move)
             if score > alpha:
                 best_move, alpha = move, score
@@ -218,18 +284,24 @@ class StudentAgent(Agent):
 
     def step(self, board, reserves, player, opponent):
         self.deadline = time.perf_counter() + TIME_BUDGET
+        ply = 2 * self.calls + player - 1
+        self.calls += 1
         self.load(board, reserves)
+
+        if len(self.table) > TABLE_LIMIT // 2 or ply >= MAX_PLIES - 12:
+            self.table.clear()
+
         moves = self.moves_for(player)
         if not moves:
             return random_move(board, reserves, player)
         best_move = moves[0]
         for depth in range(1, MAX_DEPTH + 1):
             try:
-                move, score = self.search_root(player, moves, depth)
+                move, score = self.search_root(player, moves, depth, ply)
             except TimeUp:
                 break
             best_move = move
-            if abs(score) >= WIN_SCORE:
+            if abs(score) >= WIN_SCORE - MAX_PLIES:
                 break
             moves.remove(best_move)
             moves.insert(0, best_move)
