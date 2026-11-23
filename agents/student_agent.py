@@ -1,144 +1,236 @@
-"""Student agent for Goblet Gobblers: alpha-beta search with iterative deepening.
-
-How our agent picks a move:
-  1. Search depth 1, 2, 3, ... with negamax and alpha-beta pruning, until about 60% of the
-     2-second limit is used, and play the best move from the deepest search that finished.
-  2. Search moves in a sensible order: the previous depth's best move first at the root, then
-     larger pieces before smaller ones, so alpha-beta prunes more.
-  3. Score wins by how soon they happen, so the agent wins as fast as it can and, when it is
-     losing, holds out as long as it can.
-  4. Score other positions by counting open lines: a line through the blocked square is
-     ignored, and a line only one player is on is worth more the more of it they hold. A small
-     bonus goes to large pieces on top, because nothing can cover them.
-
-faster wins, the large-piece bonus, and final cleanup.
-"""
-from __future__ import annotations
-
-import time
-
 from agents.agent import Agent
-from constants import LARGE, OBSTACLE, STEP_TIME_LIMIT, WIN_LENGTH
-from helpers import LINES, get_valid_moves, execute_move, check_winner, copy_state, top_view
 from store import register_agent
+from helpers import (Move, get_valid_moves, execute_move, check_winner,
+                     check_endgame, random_move, copy_state, top_view)
+from constants import *
+import numpy as np
+import time
+from helpers import LINES
 
 
-LINE_SCORE = (0, 1, 5, 25, 0)   # value of a line by how many of its cells one player holds
-LARGE_BONUS = 2                 # per large piece on top: it can never be covered
-WIN_SCORE = 10_000              # bigger than any evaluation
+LINE_SCORE = (0, 1, 5, 25, 0)
+LARGE_BONUS = 2
+WIN_SCORE = 10_000
 INFINITY = 10 * WIN_SCORE
-TIME_BUDGET = 0.6 * STEP_TIME_LIMIT   # leave a safety margin under the 2 s limit
+TIME_BUDGET = 0.6 * STEP_TIME_LIMIT
 MAX_DEPTH = 10
+ALL_CELLS = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
+
+
+def build_cells_of():
+    """Return, for every mask, the tuple of cell numbers it contains, in order."""
+    table = [()] * (ALL_CELLS + 1)
+    for mask in range(1, ALL_CELLS + 1):
+        lowest = mask & -mask
+        table[mask] = (lowest.bit_length() - 1,) + table[mask ^ lowest]
+    return table
+
+
+def unpack(move):
+    source = (move & 31) - 1
+    return Move(None if source < 0 else divmod(source, BOARD_SIZE),
+                divmod((move >> 5) & 15, BOARD_SIZE),
+                move >> 9)
 
 
 class TimeUp(Exception):
-    """Raised inside the search when the time budget for this move is spent."""
-
-
-def after(board, reserves, player, move):
-    """Return (board, reserves) after `player` plays `move`. The originals are not changed."""
-    b, r = copy_state(board, reserves)
-    execute_move(b, r, player, move)
-    return b, r
-
-def ordered_moves(board, reserves, player):
-    """Return the legal moves of `player`, larger pieces first."""
-    moves = get_valid_moves(board, reserves, player)
-    moves.sort(key=lambda move: move.size, reverse=True)
-    return moves
+    pass
 
 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
-    """Alpha-beta search with iterative deepening, move ordering and a line-counting evaluation."""
+    cells_of = ()
 
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
+        if not StudentAgent.cells_of:
+            StudentAgent.cells_of = build_cells_of()
+        self.pieces = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]    # pieces[player][size], row 0 unused
+        self.reserve = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+        self.free_cells = ALL_CELLS
+        self.obstacle = -2
+        self.live_lines = ()
+        self.lines_through = ()
         self.deadline = 0.0
 
-    def evaluate(self, board, player):
-        """Score the board for `player`: positive is good for `player`, negative is bad."""
-        owners, sizes = top_view(board)
-        opponent = 3 - player
-        large_on_top = sizes == LARGE
-        score = LARGE_BONUS * (int((large_on_top & (owners == player)).sum())
-                               - int((large_on_top & (owners == opponent)).sum()))
-        owners = owners.tolist()
+    def set_up_lines(self, obstacle):
+        self.obstacle = obstacle
+        self.free_cells = ALL_CELLS if obstacle < 0 else ALL_CELLS ^ (1 << obstacle)
+        live = []
         for line in LINES[WIN_LENGTH]:
-            cells = [owners[r][c] for r, c in line]
-            if OBSTACLE in cells:
-                continue                    # this line can never be completed
-            mine = cells.count(player)
-            theirs = cells.count(opponent)
-            if theirs == 0:
-                score += LINE_SCORE[mine]
-            if mine == 0:
-                score -= LINE_SCORE[theirs]
-        return score
+            mask = 0
+            for row, column in line:
+                mask |= 1 << (row * BOARD_SIZE + column)
+            if obstacle < 0 or not mask & (1 << obstacle):
+                live.append(mask)
+        self.live_lines = tuple(live)
+        self.lines_through = tuple(tuple(line for line in live if line & (1 << cell))
+                                   for cell in range(BOARD_SIZE * BOARD_SIZE))
 
-    def score_move(self, board, reserves, player, move, depth, alpha, beta):
-        """Return the value for `player` of playing `move`, searching `depth` plies in total.
+    def load(self, board, reserves):
+        grid = board.tolist()
+        counts = reserves.tolist()
+        for player in (1, 2):
+            for size in (SMALL, MEDIUM, LARGE):
+                self.pieces[player][size] = 0
+                self.reserve[player][size] = counts[player][size]
+        obstacle = -1
+        for cell in range(BOARD_SIZE * BOARD_SIZE):
+            row, column = divmod(cell, BOARD_SIZE)
+            stack = grid[row][column]
+            if stack[0] == OBSTACLE:
+                obstacle = cell
+                continue
+            for size in (SMALL, MEDIUM, LARGE):
+                owner = stack[size]
+                if owner:
+                    self.pieces[owner][size] |= 1 << cell
+        if obstacle != self.obstacle:
+            self.set_up_lines(obstacle)
 
-        A win found with more depth left is a sooner win, so it scores higher (WIN_SCORE + depth).
-        """
-        b, r = after(board, reserves, player, move)
-        winner = check_winner(b, player)
-        if winner == player:
-            return WIN_SCORE + depth
+    def moves_for(self, player):
+        mine = self.pieces[player]
+        room, covered = self.landing_mask()
+        reserve = self.reserve[player]
+        cells_of = self.cells_of
+        moves = []
+        for size in (LARGE, MEDIUM, SMALL):
+            destinations = cells_of[room[size]]
+            packed_size = size << 9
+            if reserve[size]:
+                for destination in destinations:
+                    moves.append((destination << 5) | packed_size)
+            if not ALLOW_MOVES:
+                continue
+            for source in cells_of[mine[size] & ~covered[size]]:
+                packed_source = source + 1
+                for destination in destinations:
+                    moves.append(packed_source | (destination << 5) | packed_size)
+        return moves
+
+    def landing_mask(self):
+        """Return (room, covered), each a tuple indexed by size."""
+        p1, p2 = self.pieces[1], self.pieces[2]
+        at_small = p1[SMALL] | p2[SMALL]
+        at_medium = p1[MEDIUM] | p2[MEDIUM]
+        at_large = p1[LARGE] | p2[LARGE]
+        free = self.free_cells
+        room = (free & ~(at_small | at_medium | at_large),
+                free & ~(at_medium | at_large),
+                free & ~at_large)
+        covered = (at_medium | at_large, at_large, 0)
+        return room, covered
+
+    def play(self, player, move):
+        size = move >> 9
+        self.pieces[player][size] ^= 1 << ((move >> 5) & 15)
+        source = (move & 31) - 1
+        if source < 0:
+            self.reserve[player][size] -= 1
+        else:
+            self.pieces[player][size] ^= 1 << source
+
+    def take_back(self, player, move):
+        size = move >> 9
+        self.pieces[player][size] ^= 1 << ((move >> 5) & 15)
+        source = (move & 31) - 1
+        if source < 0:
+            self.reserve[player][size] += 1
+        else:
+            self.pieces[player][size] ^= 1 << source
+
+    def top_masks(self):
+        first = self.pieces[1]
+        second = self.pieces[2]
+        large = first[LARGE] | second[LARGE]
+        medium = first[MEDIUM] | second[MEDIUM]
+        open_medium = ~large
+        open_small = ~(large | medium)
+        return (first[LARGE] | (first[MEDIUM] & open_medium) | (first[SMALL] & open_small),
+                second[LARGE] | (second[MEDIUM] & open_medium) | (second[SMALL] & open_small))
+
+    def winner_after(self, player, move):
+        """Return the winner right after `player` played `move`, or 0 if nobody has a line."""
+        first, second = self.top_masks()
+        mine, theirs = (first, second) if player == 1 else (second, first)
+        source = (move & 31) - 1
+        if source >= 0:
+            for line in self.lines_through[source]:
+                if theirs & line == line:
+                    return 3 - player
+        for line in self.lines_through[(move >> 5) & 15]:
+            if mine & line == line:
+                return player
+        return 0
+
+    def evaluate(self, player):
+        """Score the position for `player`: higher is better."""
+        first, second = self.top_masks()
+        mine, theirs = (first, second) if player == 1 else (second, first)
+        score = 0
+        for line in self.live_lines:
+            n_ours = (mine & line).bit_count()
+            n_yours = (theirs & line).bit_count()
+            if n_yours == 0:
+                score += LINE_SCORE[n_ours]
+            if n_ours == 0:
+                score -= LINE_SCORE[n_yours]
+        return score + LARGE_BONUS * (self.pieces[player][LARGE].bit_count()
+                                      - self.pieces[3 - player][LARGE].bit_count())
+
+    def value_after(self, player, move, depth, alpha, beta):
+        winner = self.winner_after(player, move)
         if winner:
-            return -WIN_SCORE - depth       # the move uncovered the opponent's line
+            return WIN_SCORE + depth if winner == player else -WIN_SCORE - depth
         if depth <= 1:
-            return self.evaluate(b, player)
-        return -self.negamax(b, r, 3 - player, depth - 1, -beta, -alpha)
+            return self.evaluate(player)
+        return -self.search(3 - player, depth - 1, -beta, -alpha)
 
-    def negamax(self, board, reserves, player, depth, alpha, beta):
-        """Return the value of the position for `player`, who is about to move.
-
-        Negamax: a child's value is negated, because what is good for one player is bad for the
-        other. Raises TimeUp when the time budget is spent.
-        """
+    def search(self, player, depth, alpha, beta):
         if time.perf_counter() > self.deadline:
             raise TimeUp
-        moves = ordered_moves(board, reserves, player)
+        moves = self.moves_for(player)
         if not moves:
             return -WIN_SCORE - depth       # no legal move loses (rule 30)
         best = -INFINITY
         for move in moves:
-            score = self.score_move(board, reserves, player, move, depth, alpha, beta)
+            self.play(player, move)
+            score = self.value_after(player, move, depth, alpha, beta)
+            self.take_back(player, move)
             if score > best:
                 best = score
             if best > alpha:
                 alpha = best
             if alpha >= beta:
-                break                       # the opponent will never allow this line of play
+                break
         return best
 
-    def search_root(self, board, reserves, player, moves, depth):
-        """Search every root move to `depth` plies; return (best move, its score)."""
+    def search_root(self, player, moves, depth):
         best_move, alpha = moves[0], -INFINITY
         for move in moves:
-            score = self.score_move(board, reserves, player, move, depth, alpha, INFINITY)
+            self.play(player, move)
+            score = self.value_after(player, move, depth, alpha, INFINITY)
+            self.take_back(player, move)
             if score > alpha:
                 best_move, alpha = move, score
         return best_move, alpha
 
     def step(self, board, reserves, player, opponent):
-        """Return the best move found by searching deeper and deeper until time runs out."""
         self.deadline = time.perf_counter() + TIME_BUDGET
-        moves = ordered_moves(board, reserves, player)
+        self.load(board, reserves)
+        moves = self.moves_for(player)
         if not moves:
-            return None
+            return random_move(board, reserves, player)
         best_move = moves[0]
         for depth in range(1, MAX_DEPTH + 1):
             try:
-                move, score = self.search_root(board, reserves, player, moves, depth)
+                move, score = self.search_root(player, moves, depth)
             except TimeUp:
-                break                       # keep the result of the last finished depth
+                break
             best_move = move
             if abs(score) >= WIN_SCORE:
-                break  # a forced win or loss was found; deeper won't change it
-            #search the best move so far first next time: it usually stays the best.
+                break
             moves.remove(best_move)
             moves.insert(0, best_move)
-        return best_move
+        return unpack(best_move)
