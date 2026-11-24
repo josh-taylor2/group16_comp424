@@ -17,6 +17,9 @@ MAX_DEPTH = 10
 TABLE_LIMIT = 400_000
 CLOCK_EVERY = 512
 EXACT, LOWER_BOUND, UPPER_BOUND = 0, 1, 2
+THREAT_AGAINST = 3000
+DOUBLE_THREAT = 300
+SINGLE_THREAT = 40
 ALL_CELLS = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
 NO_MOVE = -1                    # the packed move 0 is a real move
 
@@ -186,6 +189,8 @@ class StudentAgent(Agent):
         their_room = room[their_size] if their_size >= 0 else 0
 
         score = 0
+        my_threats = 0
+        their_threats = 0
         for line in self.live_lines:
             ours = mine & line
             yours = theirs & line
@@ -195,6 +200,20 @@ class StudentAgent(Agent):
                 score += LINE_SCORE[n_ours] >> n_yours
             if not (line & ~yours & ~their_room):
                 score -= LINE_SCORE[n_yours] >> n_ours
+            if n_ours == 3:
+                cell = line & ~ours
+                if self.can_take(player, cell, line, room, covered):
+                    my_threats |= cell
+            if n_yours == 3:
+                cell = line & ~yours
+                if self.can_take(3 - player, cell, line, room, covered):
+                    their_threats |= cell
+        if their_threats:
+            return score - THREAT_AGAINST
+        if my_threats & (my_threats - 1):
+            score += DOUBLE_THREAT
+        elif my_threats:
+            score += SINGLE_THREAT
         return score + LARGE_BONUS * (self.pieces[player][LARGE].bit_count()
                                       - self.pieces[3 - player][LARGE].bit_count())
 
@@ -205,6 +224,15 @@ class StudentAgent(Agent):
             if reserve[size] or mine[size] & ~covered[size]:
                 return size
         return -1
+
+    def can_take(self, player, cell, line, room, covered):
+        """Return True if `player` can put a piece on `cell` next turn."""
+        reserve = self.reserve[player]
+        pieces = self.pieces[player]
+        for size in (SMALL, MEDIUM, LARGE):
+            if room[size] & cell and (reserve[size] or pieces[size] & (ALL_CELLS ^ (covered[size] | line))):
+                return True
+        return False
 
     def position_key(self, player):
         first = self.pieces[1]
