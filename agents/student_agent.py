@@ -8,8 +8,8 @@ import time
 from helpers import LINES
 
 
-LINE_SCORE = (0, 1, 5, 25, 0)
-LARGE_BONUS = 2
+LINE_SCORE = (0, 1, 6, 30, 900)
+LARGE_BONUS = 4
 WIN_SCORE = 100_000
 WIN_BOUND = WIN_SCORE - 1000
 TIME_BUDGET = 0.6 * STEP_TIME_LIMIT
@@ -179,16 +179,32 @@ class StudentAgent(Agent):
         """Score the position for `player`: higher is better."""
         first, second = self.top_masks()
         mine, theirs = (first, second) if player == 1 else (second, first)
+        room, covered = self.landing_mask()
+        my_size = self.largest_piece_available(player, covered)
+        their_size = self.largest_piece_available(3 - player, covered)
+        my_room = room[my_size] if my_size >= 0 else 0
+        their_room = room[their_size] if their_size >= 0 else 0
+
         score = 0
         for line in self.live_lines:
-            n_ours = (mine & line).bit_count()
-            n_yours = (theirs & line).bit_count()
-            if n_yours == 0:
-                score += LINE_SCORE[n_ours]
-            if n_ours == 0:
-                score -= LINE_SCORE[n_yours]
+            ours = mine & line
+            yours = theirs & line
+            n_ours = ours.bit_count()
+            n_yours = yours.bit_count()
+            if not (line & ~ours & ~my_room):
+                score += LINE_SCORE[n_ours] >> n_yours
+            if not (line & ~yours & ~their_room):
+                score -= LINE_SCORE[n_yours] >> n_ours
         return score + LARGE_BONUS * (self.pieces[player][LARGE].bit_count()
                                       - self.pieces[3 - player][LARGE].bit_count())
+
+    def largest_piece_available(self, player, covered):
+        reserve = self.reserve[player]
+        mine = self.pieces[player]
+        for size in (LARGE, MEDIUM, SMALL):
+            if reserve[size] or mine[size] & ~covered[size]:
+                return size
+        return -1
 
     def position_key(self, player):
         first = self.pieces[1]
