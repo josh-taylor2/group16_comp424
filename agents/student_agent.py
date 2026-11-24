@@ -15,6 +15,7 @@ WIN_BOUND = WIN_SCORE - 1000
 TIME_BUDGET = 0.6 * STEP_TIME_LIMIT
 MAX_DEPTH = 10
 TABLE_LIMIT = 400_000
+CLOCK_EVERY = 512
 EXACT, LOWER_BOUND, UPPER_BOUND = 0, 1, 2
 ALL_CELLS = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
 NO_MOVE = -1                    # the packed move 0 is a real move
@@ -56,8 +57,13 @@ class StudentAgent(Agent):
         self.live_lines = ()
         self.lines_through = ()
         self.table = {}
+        self.history = [0] * 1536
         self.calls = 0
         self.deadline = 0.0
+        self.nodes = 0
+        self.best_move = NO_MOVE
+        self.root_score = 0
+        self.depth_reached = 0
 
     def set_up_lines(self, obstacle):
         self.obstacle = obstacle
@@ -194,6 +200,7 @@ class StudentAgent(Agent):
 
     def ordered_moves(self, player, first_move):
         moves = self.moves_for(player)
+        moves.sort(key=self.history.__getitem__, reverse=True)
         if first_move != NO_MOVE and first_move in moves:
             moves.remove(first_move)
             moves.insert(0, first_move)
@@ -210,7 +217,8 @@ class StudentAgent(Agent):
         return -self.search(3 - player, depth - 1, -beta, -alpha, ply + 1)
 
     def search(self, player, depth, alpha, beta, ply):
-        if time.perf_counter() > self.deadline:
+        self.nodes += 1
+        if not self.nodes % CLOCK_EVERY and time.perf_counter() > self.deadline:
             raise TimeUp
 
         window_floor = alpha
@@ -239,6 +247,7 @@ class StudentAgent(Agent):
                 if best > alpha:
                     alpha = best
                     if alpha >= beta:
+                        self.history[move] += depth * depth
                         break
         self.store(key, depth, self.to_table(best, ply), self.to_table(window_floor, ply),
                    self.to_table(beta, ply), best_move)
@@ -272,15 +281,16 @@ class StudentAgent(Agent):
             flag = EXACT
         self.table[key] = (depth, score, flag, move)
 
-    def search_root(self, player, moves, depth, ply):
-        best_move, alpha = moves[0], -WIN_SCORE - 1
-        for move in moves:
+    def search_root(self, player, depth, ply):
+        alpha = -WIN_SCORE - 1
+        for move in self.ordered_moves(player, self.best_move):
             self.play(player, move)
             score = self.value_after(player, move, depth, alpha, WIN_SCORE + 1, ply)
             self.take_back(player, move)
             if score > alpha:
-                best_move, alpha = move, score
-        return best_move, alpha
+                alpha = score
+                self.best_move = move
+        self.root_score = alpha
 
     def step(self, board, reserves, player, opponent):
         self.deadline = time.perf_counter() + TIME_BUDGET
@@ -290,19 +300,19 @@ class StudentAgent(Agent):
 
         if len(self.table) > TABLE_LIMIT // 2 or ply >= MAX_PLIES - 12:
             self.table.clear()
+        self.history = [count >> 1 for count in self.history]
 
         moves = self.moves_for(player)
         if not moves:
             return random_move(board, reserves, player)
-        best_move = moves[0]
+        self.best_move = moves[0]
+        self.depth_reached = 0
         for depth in range(1, MAX_DEPTH + 1):
             try:
-                move, score = self.search_root(player, moves, depth, ply)
+                self.search_root(player, depth, ply)
             except TimeUp:
                 break
-            best_move = move
-            if abs(score) >= WIN_SCORE - MAX_PLIES:
+            self.depth_reached = depth
+            if abs(self.root_score) >= WIN_SCORE - MAX_PLIES:
                 break
-            moves.remove(best_move)
-            moves.insert(0, best_move)
-        return unpack(best_move)
+        return unpack(self.best_move)
