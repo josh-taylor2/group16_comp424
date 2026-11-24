@@ -20,6 +20,7 @@ EXACT, LOWER_BOUND, UPPER_BOUND = 0, 1, 2
 THREAT_AGAINST = 3000
 DOUBLE_THREAT = 300
 SINGLE_THREAT = 40
+MAX_EXTENSIONS = 1
 ALL_CELLS = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
 NO_MOVE = -1                    # the packed move 0 is a real move
 
@@ -64,6 +65,7 @@ class StudentAgent(Agent):
         self.calls = 0
         self.deadline = 0.0
         self.nodes = 0
+        self.extensions = 0
         self.best_move = NO_MOVE
         self.root_score = 0
         self.depth_reached = 0
@@ -256,9 +258,28 @@ class StudentAgent(Agent):
             return WIN_SCORE - ply if winner == player else -WIN_SCORE + ply
         if ply + 1 >= MAX_PLIES:
             return 0                        # nobody won inside the ply cap, so the game is a draw
+        if self.extensions < MAX_EXTENSIONS and self.creates_threat(player, move):
+            self.extensions += 1
+            try:
+                return -self.search(3 - player, depth, -beta, -alpha, ply + 1)
+            finally:
+                self.extensions -= 1
         if depth <= 1:
             return self.evaluate(player)
         return -self.search(3 - player, depth - 1, -beta, -alpha, ply + 1)
+
+    def creates_threat(self, player, move):
+        first, second = self.top_masks()
+        mine = first if player == 1 else second
+        masks = None
+        for line in self.lines_through[(move >> 5) & 15]:
+            ours = mine & line
+            if ours.bit_count() == 3:
+                if masks is None:
+                    masks = self.landing_mask()
+                if self.can_take(player, line & ~ours, line, masks[0], masks[1]):
+                    return True
+        return False
 
     def search(self, player, depth, alpha, beta, ply):
         self.nodes += 1
@@ -345,6 +366,7 @@ class StudentAgent(Agent):
         if len(self.table) > TABLE_LIMIT // 2 or ply >= MAX_PLIES - 12:
             self.table.clear()
         self.history = [count >> 1 for count in self.history]
+        self.extensions = 0
 
         moves = self.moves_for(player)
         if not moves:
