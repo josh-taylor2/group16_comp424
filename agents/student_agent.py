@@ -61,6 +61,8 @@ class StudentAgent(Agent):
         self.live_lines = ()
         self.lines_through = ()
         self.table = {}
+        self.eval_cache = {}
+        self.killers = [[NO_MOVE, NO_MOVE] for _ in range(MAX_PLIES + 32)]
         self.history = [0] * 1536
         self.calls = 0
         self.deadline = 0.0
@@ -244,9 +246,14 @@ class StudentAgent(Agent):
             key = (key << 16) | mask
         return (key << 1) | (player - 1)
 
-    def ordered_moves(self, player, first_move):
+    def ordered_moves(self, player, first_move, ply=None):
         moves = self.moves_for(player)
         moves.sort(key=self.history.__getitem__, reverse=True)
+        if ply is not None:
+            for killer in reversed(self.killers[ply]):
+                if killer != NO_MOVE and killer in moves:
+                    moves.remove(killer)
+                    moves.insert(0, killer)
         if first_move != NO_MOVE and first_move in moves:
             moves.remove(first_move)
             moves.insert(0, first_move)
@@ -265,7 +272,14 @@ class StudentAgent(Agent):
             finally:
                 self.extensions -= 1
         if depth <= 1:
-            return self.evaluate(player)
+            key = self.position_key(player)
+            score = self.eval_cache.get(key)
+            if score is None:
+                if len(self.eval_cache) >= TABLE_LIMIT:
+                    self.eval_cache.clear()
+                score = self.evaluate(player)
+                self.eval_cache[key] = score
+            return score
         return -self.search(3 - player, depth - 1, -beta, -alpha, ply + 1)
 
     def creates_threat(self, player, move):
@@ -298,7 +312,7 @@ class StudentAgent(Agent):
                                           or (stored_flag == UPPER_BOUND and stored_score <= alpha)):
                 return stored_score
 
-        moves = self.ordered_moves(player, best_move)
+        moves = self.ordered_moves(player, best_move, ply)
         if not moves:
             return -WIN_SCORE + ply         # no legal move loses (rule 30)
         best = -WIN_SCORE - 1
@@ -313,6 +327,10 @@ class StudentAgent(Agent):
                     alpha = best
                     if alpha >= beta:
                         self.history[move] += depth * depth
+                        killers = self.killers[ply]
+                        if killers[0] != move:
+                            killers[1] = killers[0]
+                            killers[0] = move
                         break
         self.store(key, depth, self.to_table(best, ply), self.to_table(window_floor, ply),
                    self.to_table(beta, ply), best_move)
@@ -365,6 +383,9 @@ class StudentAgent(Agent):
 
         if len(self.table) > TABLE_LIMIT // 2 or ply >= MAX_PLIES - 12:
             self.table.clear()
+        if len(self.eval_cache) > TABLE_LIMIT // 2:
+            self.eval_cache.clear()
+        self.killers = [[NO_MOVE, NO_MOVE] for _ in range(MAX_PLIES + 32)]
         self.history = [count >> 1 for count in self.history]
         self.extensions = 0
 
