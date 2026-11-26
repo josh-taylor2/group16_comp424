@@ -1,21 +1,22 @@
-from agents.agent import Agent
-from store import register_agent
-from helpers import (Move, get_valid_moves, execute_move, check_winner,
-                     check_endgame, random_move, copy_state, top_view)
-from constants import *
-import numpy as np
+from __future__ import annotations
+
 import time
-from helpers import LINES
+
+from agents.agent import Agent
+from constants import (ALLOW_MOVES, BOARD_SIZE, LARGE, MAX_PLIES, MEDIUM, OBSTACLE, SMALL,
+                       STEP_TIME_LIMIT, WIN_LENGTH)
+from helpers import LINES, Move, random_move
+from store import register_agent
 
 
-LINE_SCORE = (0, 1, 6, 30, 900)
-LARGE_BONUS = 4
-WIN_SCORE = 100_000
-WIN_BOUND = WIN_SCORE - 1000
-TIME_BUDGET = 0.6 * STEP_TIME_LIMIT
-MAX_DEPTH = 10
+TIME_BUDGET = 0.65 * STEP_TIME_LIMIT
+MAX_DEPTH = 20
 TABLE_LIMIT = 400_000
 CLOCK_EVERY = 512
+WIN_SCORE = 100_000
+WIN_BOUND = WIN_SCORE - 1000
+LINE_SCORE = (0, 1, 6, 30, 900)
+LARGE_BONUS = 4
 EXACT, LOWER_BOUND, UPPER_BOUND = 0, 1, 2
 THREAT_AGAINST = 3000
 DOUBLE_THREAT = 300
@@ -192,6 +193,9 @@ class StudentAgent(Agent):
         my_room = room[my_size] if my_size >= 0 else 0
         their_room = room[their_size] if their_size >= 0 else 0
 
+        my_gap = ~mine & ~my_room
+        their_gap = ~theirs & ~their_room
+
         score = 0
         my_threats = 0
         their_threats = 0
@@ -200,9 +204,9 @@ class StudentAgent(Agent):
             yours = theirs & line
             n_ours = ours.bit_count()
             n_yours = yours.bit_count()
-            if not (line & ~ours & ~my_room):
+            if not (line & my_gap):
                 score += LINE_SCORE[n_ours] >> n_yours
-            if not (line & ~yours & ~their_room):
+            if not (line & their_gap):
                 score -= LINE_SCORE[n_yours] >> n_ours
             if n_ours == 3:
                 cell = line & ~ours
@@ -314,7 +318,15 @@ class StudentAgent(Agent):
 
         moves = self.ordered_moves(player, best_move, ply)
         if not moves:
-            return -WIN_SCORE + ply         # no legal move loses (rule 30)
+            if ALLOW_MOVES:
+                return -WIN_SCORE + ply # a player with no legal move loses (rule 30)
+            if not self.moves_for(3 - player):
+                return 0
+            if ply + 1 >= MAX_PLIES:
+                return 0
+            if depth <= 1:
+                return self.evaluate(player)
+            return -self.search(3 - player, depth - 1, -beta, -alpha, ply + 1)
         best = -WIN_SCORE - 1
         for move in moves:
             self.play(player, move)
@@ -332,13 +344,12 @@ class StudentAgent(Agent):
                             killers[1] = killers[0]
                             killers[0] = move
                         break
-        self.store(key, depth, self.to_table(best, ply), self.to_table(window_floor, ply),
-                   self.to_table(beta, ply), best_move)
+        self.store(key, depth, self.to_table(best, ply), self.to_table(window_floor, ply),self.to_table(beta, ply), best_move)
         return best
 
     @staticmethod
     def to_table(score, ply):
-        """Turn a win score found at `ply` into 'win in so many plies from here'."""
+        """Turn a score found at `ply` into one that holds wherever the position is reached."""
         if score > WIN_BOUND:
             return score + ply
         if score < -WIN_BOUND:
@@ -387,7 +398,6 @@ class StudentAgent(Agent):
             self.eval_cache.clear()
         self.killers = [[NO_MOVE, NO_MOVE] for _ in range(MAX_PLIES + 32)]
         self.history = [count >> 1 for count in self.history]
-        self.extensions = 0
 
         moves = self.moves_for(player)
         if not moves:
